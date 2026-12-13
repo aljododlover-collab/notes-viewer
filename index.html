@@ -59,6 +59,17 @@
   .callout-tip, .callout-success, .callout-check, .callout-done { --accent: #1f9d55; }
   .msg { text-align: center; color: var(--muted); margin-top: 18vh; }
   .flash { animation: flash 1.2s ease-out; }
+  .icon-btn { background: none; border: 1px solid var(--line); color: var(--fg); border-radius: 8px;
+              width: 32px; height: 30px; font-size: 15px; line-height: 1; cursor: pointer; flex: none; }
+  .icon-btn:disabled { opacity: .35; cursor: default; }
+  #searchbar { display: none; position: sticky; top: 45px; z-index: 4; gap: 6px; align-items: center;
+               padding: 8px 18px; background: var(--bg); border-bottom: 1px solid var(--line); }
+  #searchbar.open { display: flex; }
+  #q { flex: 1; min-width: 0; font: inherit; font-size: 15px; padding: 6px 10px; border-radius: 8px;
+       border: 1px solid var(--line); background: var(--code); color: var(--fg); }
+  #count { font-size: 13px; color: var(--muted); min-width: 52px; text-align: center; }
+  mark.hit { background: #ffd54a; color: #000; border-radius: 3px; padding: 0; }
+  mark.hit.cur { background: #ff8a00; color: #000; box-shadow: 0 0 0 2px #ff8a00; }
   @keyframes flash { from { background: color-mix(in srgb, var(--accent) 12%, transparent); } to { background: transparent; } }
 </style>
 </head>
@@ -67,7 +78,15 @@
   <span id="dot" class="dot"></span>
   <span id="state">جاري التحميل…</span>
   <span id="updated"></span>
+  <button id="searchBtn" class="icon-btn" title="بحث" aria-label="بحث">🔍</button>
 </header>
+<div id="searchbar" role="search">
+  <input id="q" type="search" placeholder="ابحث في الملاحظة…" autocomplete="off" dir="auto">
+  <span id="count"></span>
+  <button id="prev" class="icon-btn" title="السابق" aria-label="النتيجة السابقة">▲</button>
+  <button id="next" class="icon-btn" title="التالي" aria-label="النتيجة التالية">▼</button>
+  <button id="closeSearch" class="icon-btn" title="إغلاق" aria-label="إغلاق البحث">✕</button>
+</div>
 <main>
   <h1 id="title" dir="auto"></h1>
   <article id="content" dir="auto"></article>
@@ -167,6 +186,7 @@
     var art = $('content');
     try { art.innerHTML = render(text); }
     catch (e) { art.innerHTML = ''; var pre = document.createElement('pre'); pre.textContent = text; art.appendChild(pre); }
+    hits = []; if ($('q').value.trim()) runSearch(true);
     if (!firstRender) { art.classList.remove('flash'); void art.offsetWidth; art.classList.add('flash'); }
     firstRender = false;
     updatedAt = new Date(gist.updated_at || Date.now());
@@ -211,6 +231,99 @@
     }
     if (!document.hidden) timer = setTimeout(poll, next);
   }
+
+  // ---------- search (ignores Arabic diacritics & letter variants) ----------
+  var hits = [], cur = -1, searchTimer = null;
+  function normChar(c) {
+    var code = c.charCodeAt(0);
+    if ((code >= 0x064B && code <= 0x065F) || code === 0x0670 || code === 0x0640) return '';
+    switch (c) {
+      case 'أ': case 'إ': case 'آ': case 'ٱ': return 'ا';
+      case 'ى': return 'ي';
+      case 'ة': return 'ه';
+      case 'ؤ': return 'و';
+      case 'ئ': return 'ي';
+    }
+    return c.toLowerCase();
+  }
+  function normalize(str) { var o = ''; for (var i = 0; i < str.length; i++) o += normChar(str[i]); return o; }
+
+  function clearHits() {
+    $('content').querySelectorAll('mark.hit').forEach(function (m) {
+      var p = m.parentNode; p.replaceChild(document.createTextNode(m.textContent), m); p.normalize();
+    });
+    hits = []; cur = -1;
+  }
+
+  function runSearch(keepPos) {
+    var prevCur = cur;
+    clearHits();
+    var q = normalize($('q').value.trim());
+    if (!q) { updateCount(); return; }
+    var walker = document.createTreeWalker($('content'), NodeFilter.SHOW_TEXT, {
+      acceptNode: function (n) {
+        if (!n.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+        if (n.parentNode.closest('.katex, script, style')) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    var nodes = []; while (walker.nextNode()) nodes.push(walker.currentNode);
+    nodes.forEach(function (node) {
+      var text = node.nodeValue, norm = '', map = [];
+      for (var i = 0; i < text.length; i++) { var c = normChar(text[i]); for (var k = 0; k < c.length; k++) { norm += c[k]; map.push(i); } }
+      var ranges = [], from = 0, idx;
+      while ((idx = norm.indexOf(q, from)) !== -1) {
+        var start = map[idx], endNorm = idx + q.length;
+        var end = endNorm < map.length ? map[endNorm] : text.length;
+        // swallow trailing diacritics that belong to the last matched letter
+        while (end < text.length && normChar(text[end]) === '') end++;
+        ranges.push([start, end]); from = endNorm;
+      }
+      for (var r = ranges.length - 1; r >= 0; r--) {
+        var range = document.createRange();
+        range.setStart(node, ranges[r][0]); range.setEnd(node, ranges[r][1]);
+        var mark = document.createElement('mark'); mark.className = 'hit';
+        range.surroundContents(mark);
+      }
+    });
+    hits = Array.prototype.slice.call($('content').querySelectorAll('mark.hit'));
+    if (hits.length) go(keepPos && prevCur >= 0 ? Math.min(prevCur, hits.length - 1) : 0, !keepPos);
+    else updateCount();
+  }
+
+  function go(i, scroll) {
+    if (!hits.length) return;
+    if (cur >= 0 && hits[cur]) hits[cur].classList.remove('cur');
+    cur = (i + hits.length) % hits.length;
+    hits[cur].classList.add('cur');
+    if (scroll !== false) hits[cur].scrollIntoView({ block: 'center', behavior: 'smooth' });
+    updateCount();
+  }
+
+  function updateCount() {
+    var q = $('q').value.trim();
+    $('count').textContent = !q ? '' : hits.length ? (cur + 1) + ' / ' + hits.length : 'لا نتائج';
+    $('prev').disabled = $('next').disabled = hits.length < 2;
+  }
+
+  function openSearch() { $('searchbar').classList.add('open'); $('q').focus(); $('q').select(); }
+  function closeSearch() { $('searchbar').classList.remove('open'); $('q').value = ''; clearHits(); updateCount(); }
+
+  $('searchBtn').addEventListener('click', function () {
+    if ($('searchbar').classList.contains('open')) closeSearch(); else openSearch();
+  });
+  $('closeSearch').addEventListener('click', closeSearch);
+  $('next').addEventListener('click', function () { go(cur + 1); });
+  $('prev').addEventListener('click', function () { go(cur - 1); });
+  $('q').addEventListener('input', function () { clearTimeout(searchTimer); searchTimer = setTimeout(function () { runSearch(false); }, 200); });
+  $('q').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); go(e.shiftKey ? cur - 1 : cur + 1); }
+    else if (e.key === 'Escape') closeSearch();
+  });
+  document.addEventListener('keydown', function (e) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && $('content').textContent.trim()) { e.preventDefault(); openSearch(); }
+  });
+  updateCount();
 
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) clearTimeout(timer); else poll();
